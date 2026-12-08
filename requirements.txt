@@ -1,0 +1,6 @@
+flask>=3.0
+gunicorn>=22.0
+requests>=2.31
+yt-dlp[default]
+imageio-ffmpeg>=0.5
+deno
