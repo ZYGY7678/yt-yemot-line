@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: yt-yemot-line
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn server:app --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:$PORT
+    healthCheckPath: /
+    envVars:
+      - key: YEMOT_TOKEN
+        sync: false
+      - key: SONGS_EXT
+        value: "9"
