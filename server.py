@@ -10,6 +10,8 @@
   SONGS_EXT        שלוחה לשמירת השירים, ברירת מחדל 9
   MAX_SECONDS      אורך מקסימלי של שיר בשניות, ברירת מחדל 900
   WAIT_SECONDS     כמה שניות להמתין בתוך בקשה אחת לפני שמשמיעים "נא להמתין", ברירת מחדל 20
+  GROQ_API_KEY     (מומלץ) מפתח Groq לזיהוי דיבור. בלעדיו משתמשים בזיהוי הדיבור של ימות (עולה יחידות)
+  STT_LANG         שפת הדיבור ל-Groq, ברירת מחדל he
   YT_COOKIES       (לא חובה) תוכן קובץ cookies.txt של יוטיוב, אם יוטיוב חוסם את השרת
 """
 import os
@@ -30,6 +32,8 @@ SONGS_EXT = os.environ.get("SONGS_EXT", "9").strip().strip("/")
 MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "900"))
 WAIT_SECONDS = int(os.environ.get("WAIT_SECONDS", "20"))
 YT_COOKIES = os.environ.get("YT_COOKIES", "")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+STT_LANG = os.environ.get("STT_LANG", "he").strip()
 YEMOT_API = "https://www.call2all.co.il/ym/api"
 
 app = Flask(__name__)
@@ -109,7 +113,7 @@ def upload_to_yemot(wav_path, name):
     with open(wav_path, "rb") as f:
         r = requests.post(
             YEMOT_API + "/UploadFile",
-            data={"token": YEMOT_TOKEN, "path": "ivr2:%s/%s.wav" % (SONGS_EXT, name),
+            data={"token": YEMOT_TOKEN, "path": "ivr2:/%s/%s.wav" % (SONGS_EXT, name),
                   "convertAudio": "1"},
             files={"file": (name + ".wav", f, "audio/wav")},
             timeout=120)
@@ -125,15 +129,60 @@ def delete_from_yemot(name):
     try:
         requests.get(YEMOT_API + "/FileAction",
                      params={"token": YEMOT_TOKEN, "action": "delete",
-                             "what": "ivr2:%s/%s.wav" % (SONGS_EXT, name)}, timeout=20)
+                             "what": "ivr2:/%s/%s.wav" % (SONGS_EXT, name)}, timeout=20)
     except Exception as e:
         log("delete failed", e)
 
 
-def process_song(call_id, query):
-    """רץ ברקע: חיפוש -> הורדה -> המרה -> העלאה."""
+def rec_path(value):
+    """הערך שימות מחזירה אחרי הקלטה הוא נתיב הקובץ, למשל /1/rec123"""
+    p = value.strip()
+    if p.startswith("ivr2:"):
+        p = p[5:]
+    if not p.startswith("/"):
+        p = "/" + p
+    if not re.search(r"\.(wav|mp3|ogg)$", p, re.I):
+        p += ".wav"
+    return p
+
+
+def transcribe_recording(value, tmp):
+    """מוריד את ההקלטה מימות ומתמלל ב-Groq (Whisper)."""
+    path = rec_path(value)
+    r = requests.get(YEMOT_API + "/DownloadFile",
+                     params={"token": YEMOT_TOKEN, "path": "ivr2:" + path}, timeout=60)
+    if r.status_code != 200 or len(r.content) < 500 or r.content[:1] == b"{":
+        raise RuntimeError("recording download failed: %s %s" % (r.status_code, r.content[:120]))
+    local = os.path.join(tmp, "rec.wav")
+    with open(local, "wb") as f:
+        f.write(r.content)
+    try:  # מוחקים את ההקלטה מהמערכת
+        requests.get(YEMOT_API + "/FileAction",
+                     params={"token": YEMOT_TOKEN, "action": "delete", "what": "ivr2:" + path}, timeout=20)
+    except Exception:
+        pass
+    data = {"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0"}
+    if STT_LANG:
+        data["language"] = STT_LANG
+    with open(local, "rb") as f:
+        g = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                          headers={"Authorization": "Bearer " + GROQ_API_KEY},
+                          data=data, files={"file": ("rec.wav", f, "audio/wav")}, timeout=60)
+    if g.status_code != 200:
+        raise RuntimeError("groq failed: %s %s" % (g.status_code, g.text[:200]))
+    text = (g.json().get("text") or "").strip()
+    log("transcript:", text)
+    if not text:
+        raise RuntimeError("empty transcript")
+    return text
+
+
+def process_song(call_id, query=None, rec=None):
+    """רץ ברקע: (תמלול) -> חיפוש -> הורדה -> המרה -> העלאה."""
     tmp = tempfile.mkdtemp(prefix="yt_")
     try:
+        if rec:
+            query = transcribe_recording(rec, tmp)[:100]
         url, title = search_youtube(query)
         src = download_audio(url, tmp)
         wav = os.path.join(tmp, "song.wav")
@@ -163,6 +212,10 @@ def reply(text):
 
 
 def ask_song():
+    if GROQ_API_KEY:
+        # הקלטה (נשמרת בשלוחה הנוכחית) ותמלול ב-Groq: לא עולה יחידות זיהוי דיבור
+        name = "rec%d" % int(time.time() * 1000)
+        return reply("read=t-אמרו את שם השיר ובסיום הקישו סולמית=SongRec,no,record,,%s,no,no,no,1,10" % name)
     return reply("read=t-אמרו את שם השיר שברצונכם לשמוע=SongName,,voice")
 
 
@@ -201,16 +254,23 @@ def yemot():
         threading.Thread(target=delete_from_yemot, args=(n,), daemon=True).start()
 
     song = (p.get("SongName") or "").strip()
+    rec = (p.get("SongRec") or "").strip()
+    if rec.lower() in ("none", "null"):
+        rec = ""
     with LOCK:
         job = JOBS.get(call_id)
 
     if job is None:
-        if not song or song.lower() in ("none", "null"):
+        if GROQ_API_KEY and rec:
+            args = (call_id, None, rec)
+        elif song and song.lower() not in ("none", "null"):
+            args = (call_id, song[:100], None)
+        else:
             return ask_song()
-        job = {"status": "pending", "query": song}
+        job = {"status": "pending"}
         with LOCK:
             JOBS[call_id] = job
-        threading.Thread(target=process_song, args=(call_id, song[:100]), daemon=True).start()
+        threading.Thread(target=process_song, args=args, daemon=True).start()
 
     # ממתינים בתוך הבקשה (המאזין שומע מוזיקה בהמתנה אם הוגדר api_wait_answer_music_on_hold)
     deadline = time.time() + WAIT_SECONDS
